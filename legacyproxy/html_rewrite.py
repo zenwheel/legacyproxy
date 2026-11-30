@@ -909,7 +909,6 @@ def rewrite_html(html_text, base_url, profile, map_url, fetch_css=None, max_imag
 
 def load_stylesheets(refs, base_url, fetch_css, viewport):
 	"""Fetch and parse the page's stylesheets (in order, with @imports, in parallel)."""
-	from concurrent.futures import ThreadPoolExecutor
 	sources = []
 	for ref in refs:
 		kind, value, media = ref
@@ -920,11 +919,7 @@ def load_stylesheets(refs, base_url, fetch_css, viewport):
 		elif fetch_css:
 			sources.append(('url', urljoin(base_url, value), None))
 	urls = [s[1] for s in sources if s[0] == 'url']
-	texts = {}
-	if urls and fetch_css:
-		with ThreadPoolExecutor(max_workers=4) as pool:
-			for u, t in zip(urls, pool.map(fetch_css, urls[:12])):
-				texts[u] = t
+	texts = _fetch_parallel(fetch_css, urls[:12]) if urls and fetch_css else {}
 	sheets = []
 	for kind, value, base in sources:
 		if kind == 'text':
@@ -935,6 +930,35 @@ def load_stylesheets(refs, base_url, fetch_css, viewport):
 			continue
 		_add_sheet(sheets, text, base, fetch_css, viewport, 0)
 	return sheets
+
+
+def _fetch_parallel(fetch, urls, workers=4):
+	"""Return {url: fetch(url)} using a few threads. Plain threading rather than
+	concurrent.futures, which minimal Python installs (Debian python3-minimal) lack."""
+	import threading
+	results = {}
+	pending = list(urls)
+	lock = threading.Lock()
+
+	def work():
+		while True:
+			with lock:
+				if not pending:
+					return
+				url = pending.pop(0)
+			try:
+				text = fetch(url)
+			except Exception:
+				text = None
+			with lock:
+				results[url] = text
+
+	threads = [threading.Thread(target=work, daemon=True) for _ in range(min(workers, len(pending)))]
+	for t in threads:
+		t.start()
+	for t in threads:
+		t.join()
+	return results
 
 
 def _add_sheet(sheets, text, base, fetch_css, viewport, depth):
